@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -57,6 +57,7 @@ jobs:
             mingw-w64-ucrt-x86_64-qt6-declarative
             mingw-w64-ucrt-x86_64-kcompletion
             mingw-w64-ucrt-x86_64-kiconthemes
+            mingw-w64-ucrt-x86_64-kwidgetsaddons
             mingw-w64-ucrt-x86_64-breeze-icons
             mingw-w64-ucrt-x86_64-libkdegames
             mingw-w64-ucrt-x86_64-gettext-tools
@@ -86,13 +87,17 @@ jobs:
           cmake --build build -j"$(nproc)" 2>&1 | tee -a build.log
           cmake --install build 2>&1 | tee -a build.log
 
-      - name: Upload build log on failure
+      - name: Post build log on failure
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (Test-Path build.log) {
+            $tail = (Get-Content build.log -Tail 120) -join "`n"
+            $body = "### Build failed log (tail)`n``````text`n$tail`n``````"
+            $body | gh api -X POST "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/comments" -F body=@-
+          }
 
       - name: Bundle DLLs, Qt plugins, and assets
         run: |
@@ -110,7 +115,7 @@ jobs:
             fi
           done
 
-          # Also ensure Qt plugins (platforms, styles, imageformats, iconengines, tls, texttospeech) and their deps are copied
+          # Also ensure Qt plugins and their deps are copied
           for plug in platforms styles imageformats iconengines tls texttospeech; do
             if [ -d "/ucrt64/share/qt6/plugins/$plug" ]; then
               mkdir -p "stage/bin/$plug"
@@ -197,3 +202,14 @@ jobs:
           name: knights-windows-x86_64
           path: dist/Knights-Windows-x64-Setup.exe
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "windows-latest"
+          gh release delete $tag --cleanup-tag --yes 2>$null
+          gh release create $tag dist/Knights-Windows-x64-Setup.exe `
+            --title "KDE Knights for Windows (x64)" `
+            --notes "Automated MSYS2 UCRT64 + NSIS Windows build of KDE Knights."
