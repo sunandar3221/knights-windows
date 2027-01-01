@@ -1,0 +1,114 @@
+name: Build Windows (KDE Craft)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VSDEVSH: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify MSVC 2022 toolset
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "no vswhere at $vswhere" }
+          $path = & $vswhere -property installationPath -nologo -latest -products '*' `
+            -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          if (-not $path) {
+            throw 'Visual Studio 2022 with C++ toolset not found on runner.'
+          }
+          Write-Host "VS 2022 at $path"
+
+      - name: Remove conflicting toolchains
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item -Path 'C:\mingw64' -Recurse -Force -ErrorAction Ignore
+          Remove-Item -Path 'C:\Strawberry' -Recurse -Force -ErrorAction Ignore
+          Remove-Item -Path 'C:\Program Files\Git\bin\sh.exe' -Force -ErrorAction Ignore
+          git config --global core.autocrlf false
+
+      - name: Bootstrap KDE Craft
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          $env:ANDROID_SDK_ROOT = $null
+          python -m pip install --upgrade certifi
+          $installer = Join-Path $env:RUNNER_TEMP 'install_craft.ps1'
+          Invoke-WebRequest -Uri 'https://invent.kde.org/packaging/craft/-/raw/master/setup/install_craft.ps1' -OutFile $installer
+          Unblock-File -Path $installer
+          & $installer -use-defaults -root C:\CraftRoot
+          if (-not (Test-Path 'C:\CraftRoot\craft\craftenv.ps1')) {
+            throw 'Craft bootstrap did not produce craftenv.ps1'
+          }
+          Unblock-File -Path C:\CraftRoot\craft\craftenv.ps1
+          (Get-Content C:\CraftRoot\craft\craftenv.ps1) -replace '^cls$', '' | Set-Content C:\CraftRoot\craft\craftenv.ps1
+
+      - name: Install Knights dependencies from Craft cache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          $env:ANDROID_SDK_ROOT = $null
+          . C:\CraftRoot\craft\craftenv.ps1
+          Set-Location $env:GITHUB_WORKSPACE
+          $ok = $false
+          foreach ($attempt in 1..3) {
+            Write-Host "craft install-deps attempt $attempt"
+            craft --ci-mode --use-cache --install-deps kde/kdegames/knights
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Write-Warning "craft exited $LASTEXITCODE, retrying"
+          }
+          if (-not $ok) { throw 'Craft failed to install Knights dependencies' }
+
+      - name: Build and install Knights from source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          $env:ANDROID_SDK_ROOT = $null
+          . C:\CraftRoot\craft\craftenv.ps1
+          Set-Location $env:GITHUB_WORKSPACE
+          craft --ci-mode --no-cache --src-dir "$env:GITHUB_WORKSPACE" kde/kdegames/knights
+          if ($LASTEXITCODE -ne 0) { throw "Craft build failed with exit code $LASTEXITCODE" }
+
+      - name: Package Knights Windows installer (.exe)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          $env:ANDROID_SDK_ROOT = $null
+          . C:\CraftRoot\craft\craftenv.ps1
+          Set-Location $env:GITHUB_WORKSPACE
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\dist" | Out-Null
+          craft --ci-mode --src-dir "$env:GITHUB_WORKSPACE" --options "packager.UseCache=False" --package kde/kdegames/knights
+          if ($LASTEXITCODE -ne 0) { throw "Craft package failed with exit code $LASTEXITCODE" }
+          Get-ChildItem -Path C:\CraftRoot\tmp -Recurse -Include *.exe,*.7z,*.zip,*.sha256 | ForEach-Object {
+            Write-Host "Found package: $($_.FullName) ($($_.Length) bytes)"
+            Copy-Item $_.FullName -Destination "$env:GITHUB_WORKSPACE\dist\" -Force
+          }
+          Get-ChildItem "$env:GITHUB_WORKSPACE\dist" | Format-Table Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: knights-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
