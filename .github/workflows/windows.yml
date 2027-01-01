@@ -59,6 +59,8 @@ jobs:
             mingw-w64-ucrt-x86_64-kiconthemes
             mingw-w64-ucrt-x86_64-breeze-icons
             mingw-w64-ucrt-x86_64-libkdegames
+            mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-icoutils
             mingw-w64-ucrt-x86_64-ntldd
             mingw-w64-ucrt-x86_64-nsis
             git
@@ -80,9 +82,17 @@ jobs:
           cmake -B build -S . -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
-            -DBUILD_TESTING=OFF
-          cmake --build build -j"$(nproc)"
-          cmake --install build
+            -DBUILD_TESTING=OFF 2>&1 | tee build.log
+          cmake --build build -j"$(nproc)" 2>&1 | tee -a build.log
+          cmake --install build 2>&1 | tee -a build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Bundle DLLs, Qt plugins, and assets
         run: |
