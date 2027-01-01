@@ -98,6 +98,7 @@ target_link_libraries(knights
      KF6::Svg
      KF6::TextWidgets
      KF6::Wallet
+     Qt6::DBus
      Qt6::Network
      Qt6::Gui
 )
