@@ -1,4 +1,4 @@
-name: Build Windows (KDE Craft)
+name: Build Windows (MSYS2 UCRT64)
 
 on:
   push:
@@ -12,102 +12,161 @@ on:
 permissions:
   contents: read
 
-env:
-  VSDEVSH: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1
-
-defaults:
-  run:
-    shell: pwsh
-
 jobs:
   build-windows:
-    runs-on: windows-2022
-    timeout-minutes: 120
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: msys2 {0}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify MSVC 2022 toolset
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { throw "no vswhere at $vswhere" }
-          $path = & $vswhere -property installationPath -nologo -latest -products '*' `
-            -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
-          if (-not $path) {
-            throw 'Visual Studio 2022 with C++ toolset not found on runner.'
-          }
-          Write-Host "VS 2022 at $path"
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-extra-cmake-modules
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-speech
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-kcoreaddons
+            mingw-w64-ucrt-x86_64-kdbusaddons
+            mingw-w64-ucrt-x86_64-kconfigwidgets
+            mingw-w64-ucrt-x86_64-kcrash
+            mingw-w64-ucrt-x86_64-ki18n
+            mingw-w64-ucrt-x86_64-ktextwidgets
+            mingw-w64-ucrt-x86_64-kxmlgui
+            mingw-w64-ucrt-x86_64-kplotting
+            mingw-w64-ucrt-x86_64-kdoctools
+            mingw-w64-ucrt-x86_64-kwallet
+            mingw-w64-ucrt-x86_64-ksvg
+            mingw-w64-ucrt-x86_64-kcompletion
+            mingw-w64-ucrt-x86_64-kiconthemes
+            mingw-w64-ucrt-x86_64-breeze-icons
+            mingw-w64-ucrt-x86_64-libkdegames
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-nsis
 
-      - name: Remove conflicting toolchains
+      - name: Configure and build Knights
         run: |
-          $ErrorActionPreference = 'Stop'
-          git config --global core.autocrlf false
-          git clone --depth 1 https://github.com/KDE/craft.git C:\CraftSrc
-          Remove-Item -Path 'C:\mingw64' -Recurse -Force -ErrorAction Ignore
-          Remove-Item -Path 'C:\Strawberry' -Recurse -Force -ErrorAction Ignore
-          Remove-Item -Path 'C:\Program Files\Git\bin\sh.exe' -Force -ErrorAction Ignore
+          set -euo pipefail
+          cmake -B build -S . -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
+            -DBUILD_TESTING=OFF
+          cmake --build build -j"$(nproc)"
+          cmake --install build
 
-      - name: Bootstrap KDE Craft
+      - name: Bundle DLLs, Qt plugins, and assets
         run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
-          $env:ANDROID_SDK_ROOT = $null
-          python -m pip install --upgrade certifi
-          New-Item -ItemType Directory -Force -Path 'C:\CraftRoot\download' | Out-Null
-          python C:\CraftSrc\setup\CraftBootstrap.py --prefix C:\CraftRoot --branch master --localDev C:\CraftSrc --use-defaults
-          if (-not (Test-Path 'C:\CraftRoot\craft\craftenv.ps1')) {
-            throw 'Craft bootstrap did not produce craftenv.ps1'
-          }
-          Unblock-File -Path C:\CraftRoot\craft\craftenv.ps1
-          (Get-Content C:\CraftRoot\craft\craftenv.ps1) -replace '^cls$', '' | Set-Content C:\CraftRoot\craft\craftenv.ps1
+          set -euo pipefail
+          mkdir -p stage/bin
+          if command -v windeployqt6 >/dev/null 2>&1; then
+            windeployqt6 --no-compiler-runtime --no-opengl-sw --no-system-d3d-compiler --no-translations stage/bin/knights.exe || true
+          fi
 
-      - name: Install Knights dependencies from Craft cache
+          # Collect all non-system runtime DLL dependencies via ntldd
+          ntldd -R stage/bin/knights.exe | awk '/=>/{print $3}' | grep -iE '^(/ucrt64|[A-Za-z]:\\msys64\\ucrt64)' | while read -r dll; do
+            dll_unix="$(cygpath -u "$dll" 2>/dev/null || echo "$dll")"
+            if [ -f "$dll_unix" ]; then
+              cp -u "$dll_unix" stage/bin/
+            fi
+          done
+
+          # Also ensure Qt plugins (platforms, styles, imageformats, iconengines, tls, texttospeech) and their deps are copied
+          for plug in platforms styles imageformats iconengines tls texttospeech; do
+            if [ -d "/ucrt64/share/qt6/plugins/$plug" ]; then
+              mkdir -p "stage/bin/$plug"
+              cp -ru "/ucrt64/share/qt6/plugins/$plug/"*.dll "stage/bin/$plug/" 2>/dev/null || true
+            fi
+          done
+
+          # Collect DLL dependencies of copied plugins too
+          find stage/bin -maxdepth 2 -name '*.dll' -exec ntldd -R {} + 2>/dev/null \
+            | awk '/=>/{print $3}' \
+            | grep -iE '^(/ucrt64|[A-Za-z]:\\msys64\\ucrt64)' \
+            | sort -u \
+            | while read -r dll; do
+                dll_unix="$(cygpath -u "$dll" 2>/dev/null || echo "$dll")"
+                if [ -f "$dll_unix" ]; then
+                  cp -u "$dll_unix" stage/bin/
+                fi
+              done
+
+          # Include breeze-icons binary resource if present
+          mkdir -p stage/bin/data
+          if [ -f /ucrt64/share/icons/breeze/breeze-icons.rcc ]; then
+            cp -u /ucrt64/share/icons/breeze/breeze-icons.rcc stage/bin/icontheme.rcc
+          fi
+
+          # Include qt.conf so Qt finds bundled plugins relative to knights.exe
+          cat > stage/bin/qt.conf <<'EOF'
+          [Paths]
+          Plugins = .
+          EOF
+
+          # Ensure data files are accessible next to bin
+          if [ -d stage/share ]; then
+            cp -ru stage/share/* stage/bin/data/ 2>/dev/null || true
+          fi
+
+          ls -lh stage/bin/knights.exe
+          echo "Total DLL count: $(find stage/bin -name '*.dll' | wc -l)"
+
+      - name: Build NSIS Windows installer (.exe)
         run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
-          $env:ANDROID_SDK_ROOT = $null
-          . C:\CraftRoot\craft\craftenv.ps1
-          Set-Location $env:GITHUB_WORKSPACE
-          $ok = $false
-          foreach ($attempt in 1..3) {
-            Write-Host "craft install-deps attempt $attempt"
-            craft --ci-mode --use-cache --install-deps kde/kdegames/knights
-            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
-            Write-Warning "craft exited $LASTEXITCODE, retrying"
-          }
-          if (-not $ok) { throw 'Craft failed to install Knights dependencies' }
+          set -euo pipefail
+          mkdir -p dist
+          STAGE_WIN="$(cygpath -w "$PWD/stage/bin")"
+          OUT_WIN="$(cygpath -w "$PWD/dist/Knights-Windows-x64-Setup.exe")"
+          cat > knights.nsi <<EOF
+          !include "MUI2.nsh"
+          Name "KDE Knights"
+          OutFile "${OUT_WIN}"
+          InstallDir "\$PROGRAMFILES64\\KDE Knights"
+          RequestExecutionLevel admin
+          SetCompressor /SOLID lzma
 
-      - name: Build and install Knights from source
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
-          $env:ANDROID_SDK_ROOT = $null
-          . C:\CraftRoot\craft\craftenv.ps1
-          Set-Location $env:GITHUB_WORKSPACE
-          craft --ci-mode --no-cache --src-dir "$env:GITHUB_WORKSPACE" kde/kdegames/knights
-          if ($LASTEXITCODE -ne 0) { throw "Craft build failed with exit code $LASTEXITCODE" }
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_PAGE_FINISH
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "English"
 
-      - name: Package Knights Windows installer (.exe)
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:VSDEVSH -SkipAutomaticLocation -Arch amd64 -HostArch amd64
-          $env:ANDROID_SDK_ROOT = $null
-          . C:\CraftRoot\craft\craftenv.ps1
-          Set-Location $env:GITHUB_WORKSPACE
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\dist" | Out-Null
-          craft --ci-mode --src-dir "$env:GITHUB_WORKSPACE" --options "packager.UseCache=False" --package kde/kdegames/knights
-          if ($LASTEXITCODE -ne 0) { throw "Craft package failed with exit code $LASTEXITCODE" }
-          Get-ChildItem -Path C:\CraftRoot\tmp -Recurse -Include *.exe,*.7z,*.zip,*.sha256 | ForEach-Object {
-            Write-Host "Found package: $($_.FullName) ($($_.Length) bytes)"
-            Copy-Item $_.FullName -Destination "$env:GITHUB_WORKSPACE\dist\" -Force
-          }
-          Get-ChildItem "$env:GITHUB_WORKSPACE\dist" | Format-Table Name, Length
+          Section "Knights" SecMain
+            SetOutPath "\$INSTDIR"
+            File /r "${STAGE_WIN}\\*.*"
+            WriteUninstaller "\$INSTDIR\\Uninstall.exe"
+            CreateDirectory "\$SMPROGRAMS\\KDE Knights"
+            CreateShortCut "\$SMPROGRAMS\\KDE Knights\\Knights.lnk" "\$INSTDIR\\knights.exe"
+            CreateShortCut "\$SMPROGRAMS\\KDE Knights\\Uninstall Knights.lnk" "\$INSTDIR\\Uninstall.exe"
+            CreateShortCut "\$DESKTOP\\Knights.lnk" "\$INSTDIR\\knights.exe"
+          SectionEnd
 
-      - name: Upload Windows artifact
+          Section "Uninstall"
+            Delete "\$DESKTOP\\Knights.lnk"
+            RMDir /r "\$SMPROGRAMS\\KDE Knights"
+            RMDir /r "\$INSTDIR"
+          SectionEnd
+          EOF
+          makensis knights.nsi
+          ls -lh dist/Knights-Windows-x64-Setup.exe
+
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: knights-windows-x86_64
-          path: dist/*
+          path: dist/Knights-Windows-x64-Setup.exe
           if-no-files-found: error
