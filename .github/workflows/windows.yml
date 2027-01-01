@@ -104,19 +104,35 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p stage/bin
+          UCRT_WIN="$(cygpath -w /ucrt64)"
+          echo "UCRT64 Windows path: $UCRT_WIN"
+
+          copy_deps() {
+            local target="$1"
+            ntldd -R "$target" 2>/dev/null \
+              | awk '/=>/{print $3}' \
+              | tr '\\' '/' \
+              | while IFS= read -r dll; do
+                  [ -z "$dll" ] && continue
+                  case "$dll" in
+                    *[Uu][Cc][Rr][Tt]64/*)
+                      dll_unix="$(cygpath -u "$dll" 2>/dev/null || echo "$dll")"
+                      if [ -f "$dll_unix" ]; then
+                        cp -u "$dll_unix" stage/bin/ 2>/dev/null || true
+                      fi
+                      ;;
+                  esac
+                done
+          }
+
           if command -v windeployqt6 >/dev/null 2>&1; then
             windeployqt6 --no-compiler-runtime --no-opengl-sw --no-system-d3d-compiler --no-translations stage/bin/knights.exe || true
           fi
 
-          # Collect all non-system runtime DLL dependencies via ntldd
-          ntldd -R stage/bin/knights.exe | awk '/=>/{print $3}' | grep -iE '^(/ucrt64|[A-Za-z]:\\msys64\\ucrt64)' | while read -r dll; do
-            dll_unix="$(cygpath -u "$dll" 2>/dev/null || echo "$dll")"
-            if [ -f "$dll_unix" ]; then
-              cp -u "$dll_unix" stage/bin/
-            fi
-          done
+          # Collect all non-system runtime DLL dependencies of knights.exe
+          copy_deps stage/bin/knights.exe
 
-          # Also ensure Qt plugins and their deps are copied
+          # Copy Qt plugins
           for plug in platforms styles imageformats iconengines tls texttospeech; do
             if [ -d "/ucrt64/share/qt6/plugins/$plug" ]; then
               mkdir -p "stage/bin/$plug"
@@ -124,17 +140,12 @@ jobs:
             fi
           done
 
-          # Collect DLL dependencies of copied plugins too
-          find stage/bin -maxdepth 2 -name '*.dll' -exec ntldd -R {} + 2>/dev/null \
-            | awk '/=>/{print $3}' \
-            | grep -iE '^(/ucrt64|[A-Za-z]:\\msys64\\ucrt64)' \
-            | sort -u \
-            | while read -r dll; do
-                dll_unix="$(cygpath -u "$dll" 2>/dev/null || echo "$dll")"
-                if [ -f "$dll_unix" ]; then
-                  cp -u "$dll_unix" stage/bin/
-                fi
-              done
+          # Collect DLL dependencies of copied plugins too (2 passes for transitive deps)
+          for pass in 1 2; do
+            find stage/bin -maxdepth 2 -name '*.dll' -print0 | while IFS= read -r -d '' f; do
+              copy_deps "$f"
+            done
+          done
 
           # Include breeze-icons binary resource if present
           mkdir -p stage/bin/data
