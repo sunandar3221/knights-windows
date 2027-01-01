@@ -68,7 +68,11 @@ find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS
     Svg
 )
 
-find_package(Plasma ${PLASMA_MIN_VERSION} REQUIRED)
+if(WIN32)
+    find_package(Plasma ${PLASMA_MIN_VERSION} QUIET)
+else()
+    find_package(Plasma ${PLASMA_MIN_VERSION} REQUIRED)
+endif()
 set_package_properties(Plasma PROPERTIES
     TYPE RUNTIME
     PURPOSE "clock svg (part of the desktop theme)"
