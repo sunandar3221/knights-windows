@@ -62,6 +62,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libkdegames
             mingw-w64-ucrt-x86_64-gettext-tools
             mingw-w64-ucrt-x86_64-icoutils
+            mingw-w64-ucrt-x86_64-7zip
             mingw-w64-ucrt-x86_64-ntldd
             mingw-w64-ucrt-x86_64-nsis
             git
